@@ -17,6 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 
 DATA_PATH = Path(os.environ.get("DATA_DIR", "data")) / "subscriptions.json"
+SETTINGS_PATH = Path(os.environ.get("DATA_DIR", "data")) / "settings.json"
 MAX_FOLLOWS_PER_USER = 10
 
 
@@ -24,22 +25,32 @@ class ForwardCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.lock = asyncio.Lock()
-        self.subs: dict[str, dict[str, list[int]]] = self._load()
+        self.subs: dict[str, dict[str, list[int]]] = self._load(DATA_PATH)
+        # ユーザーごとの設定 {"<user_id>": {"silent": bool}}（未設定ならサイレント）
+        self.settings: dict[str, dict] = self._load(SETTINGS_PATH)
 
     # ---------- 保存・読み込み ----------
-    def _load(self) -> dict:
-        if DATA_PATH.exists():
+    @staticmethod
+    def _load(path: Path) -> dict:
+        if path.exists():
             try:
-                return json.loads(DATA_PATH.read_text(encoding="utf-8"))
+                return json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 pass
         return {}
 
+    @staticmethod
+    def _write(path: Path, data: dict):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
     async def _save(self):
-        DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = DATA_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.subs, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(DATA_PATH)
+        self._write(DATA_PATH, self.subs)
+
+    async def _save_settings(self):
+        self._write(SETTINGS_PATH, self.settings)
 
     def _following_of(self, guild_id: int, subscriber_id: int) -> list[int]:
         g = self.subs.get(str(guild_id), {})
@@ -94,6 +105,15 @@ class ForwardCog(commands.Cog):
         lines = [f"• <@{i}>" for i in ids]
         await interaction.response.send_message("フォロー中:\n" + "\n".join(lines), ephemeral=True)
 
+    @app_commands.command(name="silent", description="転送DMの通知のON/OFF（デフォルトは通知なし）")
+    @app_commands.describe(enabled="True: 通知なしで届く / False: 普通に通知が来る")
+    async def silent(self, interaction: discord.Interaction, enabled: bool):
+        async with self.lock:
+            self.settings.setdefault(str(interaction.user.id), {})["silent"] = enabled
+            await self._save_settings()
+        state = "通知なし（サイレント）" if enabled else "通知あり"
+        await interaction.response.send_message(f"転送DMを **{state}** に設定しました。", ephemeral=True)
+
     # ---------- 転送処理 ----------
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -118,7 +138,8 @@ class ForwardCog(commands.Cog):
                 continue
 
             try:
-                await member.send(embed=embed)
+                silent = self.settings.get(str(sid), {}).get("silent", True)
+                await member.send(embed=embed, silent=silent)
             except discord.Forbidden:
                 pass  # DM拒否中
             except discord.HTTPException:
