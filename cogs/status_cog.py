@@ -20,6 +20,7 @@ from discord.ext import commands
 SETTINGS_PATH = Path(os.environ.get("DATA_DIR", "data")) / "status_settings.json"
 DEBOUNCE_SEC = 0  # 0 = リアルタイム。ちらつきが気になるなら 10〜30 に
 MAX_RECIPIENTS = 10
+NOTIFY_OFFLINE = False  # オフラインになったときも知らせるなら True
 
 STATUS_LABEL = {
     discord.Status.online: ("🟢", "オンライン"),
@@ -137,29 +138,34 @@ class StatusCog(commands.Cog):
 
         if DEBOUNCE_SEC <= 0:
             # リアルタイム: 待たずに即送信（キャンセルしない）
-            asyncio.create_task(self._announce(after))
+            asyncio.create_task(self._announce(after, before.status))
             return
 
         old = self.pending.pop(after.id, None)
         if old:
             old.cancel()
-        self.pending[after.id] = asyncio.create_task(self._announce_later(after))
+        self.pending[after.id] = asyncio.create_task(self._announce_later(after, before.status))
 
-    async def _announce_later(self, member: discord.Member):
+    async def _announce_later(self, member: discord.Member, before_status: discord.Status):
         try:
             await asyncio.sleep(DEBOUNCE_SEC)
         except asyncio.CancelledError:
             return
         self.pending.pop(member.id, None)
-        await self._announce(member)
+        await self._announce(member, before_status)
 
-    async def _announce(self, member: discord.Member):
+    async def _announce(self, member: discord.Member, before_status: discord.Status):
         # 最新状態を取り直す
         current = member.guild.get_member(member.id) or member
         status = _norm(current.status)
         if self.last_sent.get(member.id) == status:
             return
+        prev = self.last_sent.get(member.id, _norm(before_status))
         self.last_sent[member.id] = status
+        # オフラインから戻ったときだけは必ずサイレント
+        back_from_offline = prev == discord.Status.offline and status != discord.Status.offline
+        if status == discord.Status.offline and not NOTIFY_OFFLINE:
+            return  # オフラインは知らせない（記録だけして、戻ったときは知らせる）
 
         conf = self.settings.get(str(member.id), {})
         embed = self._build_embed(current, conf)
@@ -174,7 +180,12 @@ class StatusCog(commands.Cog):
                 except discord.HTTPException:
                     continue
             try:
-                await user.send(embed=embed, silent=conf.get("silent", False))
+                await user.send(
+                    content=f"<@{member.id}>",
+                    embed=embed,
+                    silent=conf.get("silent", False) or back_from_offline,
+                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(member.id)]),
+                )
             except discord.HTTPException:
                 pass  # DM拒否中など
 
